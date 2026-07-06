@@ -20,6 +20,10 @@ configurable timeouts) rather than polling.
 
 ## Install / import
 
+```
+git clone https://github.com/diamonddiver/vlang-yamux
+```
+
 This repo is the `yamux` module (see `v.mod`). Consume it the same way any V module is
 consumed — via `v.mod` dependencies or by putting this directory (or a symlink named `yamux`)
 on V's module search path — then:
@@ -133,3 +137,8 @@ what (if any) V version is installed on the host. If you bump that pin, update `
 both the `Dockerfile`'s `ARG V_VERSION` default and the Makefile's `V_VERSION` variable together
 — they must stay in sync since `make docker-test`/`make docker-build` pass the Makefile's value
 in as the Dockerfile's build arg.
+
+## License
+
+MIT — see [LICENSE](LICENSE). This is an independent port; it is not affiliated with or
+endorsed by HashiCorp.

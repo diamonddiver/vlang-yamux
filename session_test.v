@@ -49,12 +49,17 @@ fn test_session_recv_poll_constant() {
 	assert session_recv_poll <= 1 * time.second
 }
 
-// test_is_read_timeout_err_detects_net_timeout asserts the helper recognizes
-// net's timed-out error code (returned when a per-read deadline elapses)
-// and rejects unrelated errors.
-fn test_is_read_timeout_err_detects_net_timeout() {
-	assert is_read_timeout_err(net.err_timed_out)
-	assert !is_read_timeout_err(error('some other failure'))
+// test_is_transient_read_err_detects_transient_codes asserts the helper
+// recognizes net's timed-out error code (returned when a per-read deadline
+// elapses) as well as the EAGAIN/EWOULDBLOCK/EINTR codes read_ptr's second
+// recv() can surface, and rejects unrelated errors (including other net
+// error codes, like connection-refused, that are genuine failures).
+fn test_is_transient_read_err_detects_transient_codes() {
+	assert is_transient_read_err(net.err_timed_out)
+	assert !is_transient_read_err(error('some other failure'))
+	assert is_transient_read_err(error_with_code('x', net.error_eagain))
+	assert is_transient_read_err(error_with_code('x', net.error_eintr))
+	assert !is_transient_read_err(net.err_connection_refused)
 }
 
 // test_read_exact_timeout_returns_err_without_failing_session asserts that a
@@ -75,7 +80,7 @@ fn test_read_exact_timeout_returns_err_without_failing_session() {
 	mut buf := []u8{len: 4}
 	mut off := 0
 	s.read_exact(mut buf, &off) or {
-		assert is_read_timeout_err(err)
+		assert is_transient_read_err(err)
 		assert !s.is_closed()
 		client_conn.close() or {}
 		s.conn.close() or {}
@@ -109,7 +114,7 @@ fn test_read_exact_resumes_after_partial_timeout() {
 	mut buf := []u8{len: 4}
 	mut off := 0
 	s.read_exact(mut buf, &off) or {
-		assert is_read_timeout_err(err)
+		assert is_transient_read_err(err)
 		// The 2 bytes already read off the socket must be preserved in both
 		// the buffer and the resumable offset.
 		assert off == 2
