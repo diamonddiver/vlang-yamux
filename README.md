@@ -120,8 +120,16 @@ stream.
 ## Development
 
 ```
-make test   # v test .
-make vet    # v vet .
-make fmt    # v fmt -w .
-make build  # v -shared . (this is a library with no `main` — plain `v build .` fails on purpose)
+make test         # v test .
+make vet          # v vet .
+make fmt          # v fmt -w .
+make build        # v -shared . (this is a library with no `main` — plain `v build .` fails on purpose)
+make docker-test  # v test . + v vet . inside the pinned V toolchain container (no local V install needed)
+make docker-build # cross-builds yamux_linux.so + yamux_windows.dll via Docker, exported into ./dist
 ```
+
+The Docker targets pin an exact `v` toolchain commit so builds are reproducible regardless of
+what (if any) V version is installed on the host. If you bump that pin, update `V_VERSION` in
+both the `Dockerfile`'s `ARG V_VERSION` default and the Makefile's `V_VERSION` variable together
+— they must stay in sync since `make docker-test`/`make docker-build` pass the Makefile's value
+in as the Dockerfile's build arg.
