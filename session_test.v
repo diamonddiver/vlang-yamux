@@ -153,6 +153,55 @@ fn test_idle_session_survives_multiple_recv_polls() {
 	assert buf == 'hi'.bytes()
 }
 
+// test_data_payload_straddling_recv_poll_does_not_fail_session asserts that a
+// Data frame whose payload trickles in with a gap longer than
+// session_recv_poll between the two halves does NOT tear the session down.
+// Regression test for handle_data's payload read (and discard_payload)
+// propagating net.err_timed_out straight through `!` into recv_loop's
+// s.fail(err) instead of retrying like the header read does — which used to
+// misreport a routine mid-payload gap as a fatal connection error.
+fn test_data_payload_straddling_recv_poll_does_not_fail_session() {
+	mut cs, mut ss := new_test_session_pair()!
+	defer {
+		cs.close() or {}
+		ss.close() or {}
+	}
+
+	mut send_stream := cs.open_stream() or {
+		assert false, 'open_stream failed: ${err}'
+		return
+	}
+	mut recv_stream := ss.accept_stream() or {
+		assert false, 'accept_stream failed: ${err}'
+		return
+	}
+
+	payload := [u8(0xde), 0xad, 0xbe, 0xef]
+	hdr := new_header(type_data, 0, send_stream.id(), u32(payload.len))
+	mut hdr_buf := []u8{len: header_size}
+	hdr.encode_into(mut hdr_buf)
+
+	// Write the full header plus only the first half of the payload, then
+	// wait longer than session_recv_poll before writing the rest — forcing
+	// the server's handle_data payload read to hit at least one bounded
+	// timeout mid-frame.
+	mut framed := hdr_buf.clone()
+	framed << payload[..2]
+	cs.conn.write(framed) or { assert false, 'write failed: ${err}' }
+
+	time.sleep(3 * session_recv_poll)
+	assert !ss.is_closed()
+	assert !cs.is_closed()
+
+	cs.conn.write(payload[2..]) or { assert false, 'write failed: ${err}' }
+
+	mut buf := []u8{len: payload.len}
+	recv_stream.read(mut buf) or { assert false, 'read failed: ${err}' }
+	assert buf == payload
+	assert !ss.is_closed()
+	assert !cs.is_closed()
+}
+
 fn test_session_open_and_accept_stream() {
 	mut cs, mut ss := new_test_session_pair() or {
 		assert false, 'failed to establish session pair: ${err}'

@@ -380,6 +380,30 @@ fn (mut s Session) read_exact(mut buf []u8, off &int) ! {
 	}
 }
 
+// read_exact_polling wraps read_exact with the same "bounded deadline is
+// routine, not fatal" retry loop that recv_loop applies to the frame header
+// read. Every read of frame *content* (payload bytes, whether delivered to a
+// stream or drained via discard_payload) must retry across the
+// session_recv_poll deadline too -- otherwise a payload that simply trickles
+// in with >200ms gaps between TCP segments looks identical, to the caller, to
+// a genuine connection failure, and takes the whole session down with it
+// (see handle_data's `!` propagation into recv_loop's s.fail(err)). Only a
+// closed session turns a timeout into a real error here.
+fn (mut s Session) read_exact_polling(mut buf []u8, off &int) ! {
+	for {
+		s.read_exact(mut buf, off) or {
+			if is_read_timeout_err(err) {
+				if s.is_closed() {
+					return err
+				}
+				continue
+			}
+			return err
+		}
+		return
+	}
+}
+
 // recv_loop is the session's single dedicated reader thread: it decodes
 // frames off the wire and demultiplexes them to the right stream (or
 // handles them at the session level for stream id 0).
@@ -487,7 +511,7 @@ fn (mut s Session) discard_payload(length u32) ! {
 		chunk := if remaining < u32(buf.len) { int(remaining) } else { buf.len }
 		mut slice := unsafe { buf[..chunk] }
 		mut off := 0
-		s.read_exact(mut slice, &off)!
+		s.read_exact_polling(mut slice, &off)!
 		remaining -= u32(chunk)
 	}
 }
@@ -531,7 +555,7 @@ fn (mut s Session) handle_data(hdr Header) ! {
 	if hdr.length > 0 {
 		payload = []u8{len: int(hdr.length)}
 		mut off := 0
-		s.read_exact(mut payload, &off)!
+		s.read_exact_polling(mut payload, &off)!
 	}
 	st.on_data(payload, hdr.has_flag(flag_fin))!
 }
