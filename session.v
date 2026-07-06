@@ -23,6 +23,20 @@ import time
 // on channel-closed semantics for wakeups.
 const session_wait_poll = 100 * time.millisecond
 
+// session_recv_poll bounds how long the recv loop's per-read deadline is set
+// to before it re-checks session shutdown state and retries. Kept short
+// enough that close() is noticed promptly, long enough to avoid spinning the
+// single reader thread in a busy loop.
+const session_recv_poll = 200 * time.millisecond
+
+// is_read_timeout_err reports whether err is the timeout error net's
+// TcpConn.read* methods return when a configured read deadline elapses
+// (as opposed to a real I/O failure or EOF), so callers can distinguish
+// "no data yet, keep polling" from an actual connection error.
+fn is_read_timeout_err(err IError) bool {
+	return err.code() == net.err_timed_out_code
+}
+
 // max_safe_frame_length is the largest Data-frame Length value this
 // implementation will accept off the wire. hdr.length is a full u32 as
 // decoded from the wire, but V's `int` is 32-bit signed: casting any value

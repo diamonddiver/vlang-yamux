@@ -41,6 +41,22 @@ fn new_test_session_pair() !(&Session, &Session) {
 	return cs, ss
 }
 
+// test_session_recv_poll_constant asserts session_recv_poll exists and is a
+// sane, bounded polling interval (mirrors session_wait_poll's role but for
+// the recv loop's read-timeout retry cadence).
+fn test_session_recv_poll_constant() {
+	assert session_recv_poll > 0
+	assert session_recv_poll <= 1 * time.second
+}
+
+// test_is_read_timeout_err_detects_net_timeout asserts the helper recognizes
+// net's timed-out error code (returned when a per-read deadline elapses)
+// and rejects unrelated errors.
+fn test_is_read_timeout_err_detects_net_timeout() {
+	assert is_read_timeout_err(net.err_timed_out)
+	assert !is_read_timeout_err(error('some other failure'))
+}
+
 fn test_session_open_and_accept_stream() {
 	mut cs, mut ss := new_test_session_pair() or {
 		assert false, 'failed to establish session pair: ${err}'
