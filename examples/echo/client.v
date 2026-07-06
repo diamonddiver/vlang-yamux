@@ -13,15 +13,15 @@ module main
 // `vlang-yamux`, not `yamux`, first make a `yamux`-named entry available on
 // the search path (a symlink is the simplest option):
 //
-//   ln -sfn /home/user/Documents/projects/vlang-yamux /home/user/Documents/projects/yamux
+//   ln -sfn /path/to/vlang-yamux /path/to/yamux
 //
 // Then, after server.v (see its header for the identical -path setup) is
 // already listening, run this file directly (not the examples/echo/
 // directory — both files define `fn main()`):
 //
-//   V=/home/user/.claude/jobs/759e3ff4/tmp/v-toolchain/v
-//   PATH_ARG="/home/user/Documents/projects|@vlib|@vmodules"
-//   $V -path "$PATH_ARG" run /home/user/Documents/projects/vlang-yamux/examples/echo/client.v 127.0.0.1:7777 "hello yamux"
+//   V=/path/to/v-toolchain/v
+//   PATH_ARG="/path/to/projects|@vlib|@vmodules"
+//   $V -path "$PATH_ARG" run /path/to/vlang-yamux/examples/echo/client.v 127.0.0.1:7777 "hello yamux"
 //
 // Verified working end-to-end: prints `echoed: hello yamux`.
 

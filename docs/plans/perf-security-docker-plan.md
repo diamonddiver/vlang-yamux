@@ -5,10 +5,10 @@ Source design: `docs/design/perf-security-docker-design.md`. Each task below is 
 
 Toolchain invocation used in every verification step:
 ```
-V=/home/user/.claude/jobs/759e3ff4/tmp/v-toolchain/v
-$V -path "/home/user/Documents/projects|@vlib|@vmodules" test .
-$V -path "/home/user/Documents/projects|@vlib|@vmodules" vet .
-$V -path "/home/user/Documents/projects|@vlib|@vmodules" -shared .
+V=/path/to/v-toolchain/v
+$V -path "/path/to/projects|@vlib|@vmodules" test .
+$V -path "/path/to/projects|@vlib|@vmodules" vet .
+$V -path "/path/to/projects|@vlib|@vmodules" -shared .
 ```
 
 ---
@@ -182,7 +182,7 @@ $V -path "/home/user/Documents/projects|@vlib|@vmodules" -shared .
 ### B4. Cross-compile smoke check for Windows target
 - Files: none (verification-only task; no source changes)
 - Spec: No code change. Confirm the library still cross-compiles for Windows after B1/B2.
-- Verification: `timeout 120 $V -path "/home/user/Documents/projects|@vlib|@vmodules" -os windows -shared .`
+- Verification: `timeout 120 $V -path "/path/to/projects|@vlib|@vmodules" -os windows -shared .`
   must succeed (exit 0). If the pinned toolchain lacks a mingw cross-linker locally, run this
   check instead via the Docker `build` stage from A1 (`sudo docker build --target build .`),
   which installs `gcc-mingw-w64-x86-64`.
@@ -483,10 +483,10 @@ $V -path "/home/user/Documents/projects|@vlib|@vmodules" -shared .
 - Files: none
 - Spec: Run the mandated verification order from AGENTS.md, in order, after all of Areas A-E
   are applied:
-  1. `$V -path "/home/user/Documents/projects|@vlib|@vmodules" test .`
+  1. `$V -path "/path/to/projects|@vlib|@vmodules" test .`
   2. Run `examples/echo/server.v` and `examples/echo/client.v` as two separate processes (per
      the header comments in those files) and confirm an echoed byte round-trip completes.
-  3. `$V -path "/home/user/Documents/projects|@vlib|@vmodules" vet .`
+  3. `$V -path "/path/to/projects|@vlib|@vmodules" vet .`
   Also run the Docker-based equivalents (`make docker-test`) and the Windows cross-compile
   smoke check (`-os windows -shared .` or the Docker `build` stage) as a final cross-platform
   confirmation.

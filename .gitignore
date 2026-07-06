@@ -5,3 +5,4 @@
 /out/
 examples/echo/server
 examples/echo/client
+examples/echo/repro_stall

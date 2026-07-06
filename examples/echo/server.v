@@ -15,16 +15,16 @@ module main
 // available on the search path; the simplest way is a symlink next to the
 // repo:
 //
-//   ln -sfn /home/user/Documents/projects/vlang-yamux /home/user/Documents/projects/yamux
+//   ln -sfn /path/to/vlang-yamux /path/to/yamux
 //
 // Then run each example as an individual *file* target (not the directory —
 // server.v and client.v both define `fn main()`, so compiling the whole
 // examples/echo/ directory as one target fails with a duplicate-main error;
 // each file must be its own compile target):
 //
-//   V=/home/user/.claude/jobs/759e3ff4/tmp/v-toolchain/v
-//   PATH_ARG="/home/user/Documents/projects|@vlib|@vmodules"
-//   $V -path "$PATH_ARG" run /home/user/Documents/projects/vlang-yamux/examples/echo/server.v 127.0.0.1:7777
+//   V=/path/to/v-toolchain/v
+//   PATH_ARG="/path/to/projects|@vlib|@vmodules"
+//   $V -path "$PATH_ARG" run /path/to/vlang-yamux/examples/echo/server.v 127.0.0.1:7777
 //
 // (client.v is run the same way, pointed at the same address, after the
 // server has started listening — see client.v's header for its exact
