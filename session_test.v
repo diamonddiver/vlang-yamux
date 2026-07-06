@@ -73,7 +73,8 @@ fn test_read_exact_timeout_returns_err_without_failing_session() {
 	}
 	s.conn.set_read_timeout(10 * time.millisecond)
 	mut buf := []u8{len: 4}
-	s.read_exact(mut buf) or {
+	mut off := 0
+	s.read_exact(mut buf, &off) or {
 		assert is_read_timeout_err(err)
 		assert !s.is_closed()
 		client_conn.close() or {}
@@ -81,6 +82,48 @@ fn test_read_exact_timeout_returns_err_without_failing_session() {
 		return
 	}
 	assert false, 'expected read_exact to time out'
+	client_conn.close() or {}
+	s.conn.close() or {}
+}
+
+// test_read_exact_resumes_after_partial_timeout asserts that a timeout which
+// fires after some (but not all) bytes of a read have already been
+// consumed off the socket does not lose those bytes: retrying read_exact
+// with the same `off` variable must resume from where the previous call
+// left off, not silently drop the partial progress and desync the stream.
+fn test_read_exact_resumes_after_partial_timeout() {
+	mut client_conn, server_conn := dial_loopback_pair()!
+	mut s := &Session{
+		conn:      server_conn
+		cfg:       default_config()
+		is_client: false
+		next_id:   u32(2)
+		accept_ch: chan &Stream{cap: 1}
+	}
+	s.conn.set_read_timeout(50 * time.millisecond)
+
+	// Write only half of a 4-byte "header" now; the rest arrives later,
+	// after the first read_exact call has already timed out waiting for it.
+	client_conn.write([u8(0xde), 0xad]) or { assert false, 'write failed: ${err}' }
+
+	mut buf := []u8{len: 4}
+	mut off := 0
+	s.read_exact(mut buf, &off) or {
+		assert is_read_timeout_err(err)
+		// The 2 bytes already read off the socket must be preserved in both
+		// the buffer and the resumable offset.
+		assert off == 2
+		assert buf[0] == 0xde
+		assert buf[1] == 0xad
+	}
+
+	client_conn.write([u8(0xbe), 0xef]) or { assert false, 'write failed: ${err}' }
+	s.read_exact(mut buf, &off) or {
+		assert false, 'expected resumed read_exact to succeed, got: ${err}'
+	}
+	assert off == 4
+	assert buf == [u8(0xde), 0xad, 0xbe, 0xef]
+
 	client_conn.close() or {}
 	s.conn.close() or {}
 }

@@ -345,17 +345,26 @@ fn (mut s Session) write_frame_raw(hdr Header, payload []u8) {
 	s.conn.close() or {}
 }
 
-fn (mut s Session) read_exact(mut buf []u8) ! {
-	mut off := 0
-	for off < buf.len {
-		mut chunk := unsafe { buf[off..] }
+// read_exact fills buf starting at (and updating) `off`, so a caller that
+// retries after a timeout error can resume from exactly where the previous
+// call left off instead of re-issuing the read from position 0. Bytes
+// already pulled off the socket before a timeout fires are real progress —
+// re-reading from 0 on the next call would silently drop them and desync
+// the frame stream (see recv_loop's doc comment). Callers that don't need
+// to resume across calls (a single self-contained read) can just pass a
+// fresh `mut off := 0` each time.
+fn (mut s Session) read_exact(mut buf []u8, off &int) ! {
+	for *off < buf.len {
+		mut chunk := unsafe { buf[*off..] }
 		n := s.conn.read(mut chunk) or {
 			if is_read_timeout_err(err) {
 				// A per-read deadline elapsing is routine (see
 				// session_recv_poll) — not a connection failure. Report it
 				// back to the caller without tearing the session down;
 				// recv_loop's first-read call is the only place that treats
-				// it as anything other than "retry".
+				// it as anything other than "retry". `off` has already been
+				// advanced past any bytes consumed before the timeout, so
+				// the caller can resume this exact read on its next call.
 				return err
 			}
 			s.fail(err)
@@ -365,7 +374,9 @@ fn (mut s Session) read_exact(mut buf []u8) ! {
 			s.fail(error_session_shutdown)
 			return error_session_shutdown
 		}
-		off += n
+		unsafe {
+			*off += n
+		}
 	}
 }
 
@@ -373,8 +384,16 @@ fn (mut s Session) read_exact(mut buf []u8) ! {
 // frames off the wire and demultiplexes them to the right stream (or
 // handles them at the session level for stream id 0).
 fn (mut s Session) recv_loop() {
+	// hdr_off tracks progress into s.recv_scratch across read_exact calls
+	// for the in-flight header. It must live outside the loop body (not be
+	// reset to 0 on every iteration) so that a timeout which fires after a
+	// partial header has already been read off the socket doesn't lose
+	// those bytes: the next read_exact call resumes from hdr_off instead of
+	// re-reading from 0, which would desync every frame parsed afterwards.
+	// It's reset to 0 only once a full header has actually been read.
+	mut hdr_off := 0
 	for {
-		s.read_exact(mut s.recv_scratch) or {
+		s.read_exact(mut s.recv_scratch, &hdr_off) or {
 			if is_read_timeout_err(err) {
 				// Bounded read deadline (session_recv_poll) elapsing with no
 				// header yet: not an error, just a chance to notice a
@@ -387,6 +406,7 @@ fn (mut s Session) recv_loop() {
 			}
 			return
 		}
+		hdr_off = 0
 		hdr := decode_header(s.recv_scratch) or {
 			s.fail(err)
 			return
@@ -466,7 +486,8 @@ fn (mut s Session) discard_payload(length u32) ! {
 	for remaining > 0 {
 		chunk := if remaining < u32(buf.len) { int(remaining) } else { buf.len }
 		mut slice := unsafe { buf[..chunk] }
-		s.read_exact(mut slice)!
+		mut off := 0
+		s.read_exact(mut slice, &off)!
 		remaining -= u32(chunk)
 	}
 }
@@ -509,7 +530,8 @@ fn (mut s Session) handle_data(hdr Header) ! {
 	mut payload := []u8{}
 	if hdr.length > 0 {
 		payload = []u8{len: int(hdr.length)}
-		s.read_exact(mut payload)!
+		mut off := 0
+		s.read_exact(mut payload, &off)!
 	}
 	st.on_data(payload, hdr.has_flag(flag_fin))!
 }
