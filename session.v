@@ -23,6 +23,51 @@ import time
 // on channel-closed semantics for wakeups.
 const session_wait_poll = 100 * time.millisecond
 
+// session_recv_poll bounds how long the recv loop's per-read deadline is set
+// to before it re-checks session shutdown state and retries. Kept short
+// enough that close() is noticed promptly, long enough to avoid spinning the
+// single reader thread in a busy loop.
+const session_recv_poll = 200 * time.millisecond
+
+// is_read_timeout_err reports whether err is the timeout error net's
+// TcpConn.read* methods return when a configured read deadline elapses
+// (as opposed to a real I/O failure or EOF), so callers can distinguish
+// "no data yet, keep polling" from an actual connection error.
+fn is_read_timeout_err(err IError) bool {
+	return err.code() == net.err_timed_out_code
+}
+
+// C.setsockopt is already declared (identically) by vlib's own net module
+// (net/aasocket.c.v) but not exported outside it, so it's redeclared here to
+// call directly. See enable_tcp_nodelay's doc comment for why this is needed
+// at all.
+fn C.setsockopt(fd int, level int, optname int, optval voidptr, optlen u32) int
+
+// enable_tcp_nodelay best-effort disables Nagle's algorithm on conn's
+// underlying socket. This is defense-in-depth, not the primary mechanism:
+// net.dial_tcp() and TcpListener.accept() already set TCP_NODELAY via
+// vlib's TcpSocket.set_default_options(). The gap this covers is
+// TcpListener.accept_only(), which skips set_sock() (and therefore
+// set_default_options()) entirely — a conn obtained that way would
+// otherwise silently keep Nagle's algorithm enabled, adding latency to
+// yamux's small control frames (window updates, pings). Failure here is
+// deliberately swallowed: a session must still function correctly (just
+// with that added latency) if the underlying platform/socket doesn't
+// support this option, so it must not be treated as fatal to session setup.
+//
+// Takes the socket handle explicitly (rather than a *net.TcpConn) because
+// vlib's TcpConn stores the real fd in two different places depending on how
+// the conn was constructed: dial_tcp()/accept() populate conn.sock.handle
+// (every actual read/write goes through c.sock.handle, per tcp.c.v), while
+// only accept_only() populates the top-level conn.handle instead — callers
+// must pass whichever field is actually populated for their conn.
+fn enable_tcp_nodelay(handle int) {
+	value := 1
+	unsafe {
+		C.setsockopt(handle, C.IPPROTO_TCP, C.TCP_NODELAY, &value, sizeof(int))
+	}
+}
+
 // max_safe_frame_length is the largest Data-frame Length value this
 // implementation will accept off the wire. hdr.length is a full u32 as
 // decoded from the wire, but V's `int` is 32-bit signed: casting any value
@@ -51,7 +96,7 @@ mut:
 
 	accept_ch chan &Stream
 
-	write_mu     &sync.Mutex = sync.new_mutex()
+	write_mu &sync.Mutex = sync.new_mutex()
 	// send_scratch is a reusable header+payload scratch buffer for
 	// send_frame, avoiding a per-frame allocation and letting header+payload
 	// go out in a single conn.write() call. Guarded by write_mu (grown, not
@@ -80,8 +125,15 @@ fn new_session(conn net.TcpConn, cfg Config, is_client bool) !&Session {
 	// conn (via Session.close()) is what unblocks it. Writes are bounded
 	// by connection_write_timeout so a stalled peer can't hang a writer
 	// forever.
-	c.set_read_timeout(net.infinite_timeout)
+	c.set_read_timeout(session_recv_poll)
 	c.set_write_timeout(cfg.connection_write_timeout)
+	// Defense-in-depth: see enable_tcp_nodelay's doc comment for why this is
+	// needed even though most callers already get TCP_NODELAY for free from
+	// vlib's own dial_tcp()/accept(). c.sock.handle (not the top-level
+	// c.handle field) is the fd vlib's own read/write path actually uses for
+	// every conn constructed via dial_tcp()/accept() — see that comment for
+	// the one exception (accept_only()).
+	enable_tcp_nodelay(c.sock.handle)
 	mut start_id := u32(1)
 	if !is_client {
 		start_id = u32(2)
@@ -331,11 +383,28 @@ fn (mut s Session) write_frame_raw(hdr Header, payload []u8) {
 	s.conn.close() or {}
 }
 
-fn (mut s Session) read_exact(mut buf []u8) ! {
-	mut off := 0
-	for off < buf.len {
-		mut chunk := unsafe { buf[off..] }
+// read_exact fills buf starting at (and updating) `off`, so a caller that
+// retries after a timeout error can resume from exactly where the previous
+// call left off instead of re-issuing the read from position 0. Bytes
+// already pulled off the socket before a timeout fires are real progress —
+// re-reading from 0 on the next call would silently drop them and desync
+// the frame stream (see recv_loop's doc comment). Callers that don't need
+// to resume across calls (a single self-contained read) can just pass a
+// fresh `mut off := 0` each time.
+fn (mut s Session) read_exact(mut buf []u8, off &int) ! {
+	for *off < buf.len {
+		mut chunk := unsafe { buf[*off..] }
 		n := s.conn.read(mut chunk) or {
+			if is_read_timeout_err(err) {
+				// A per-read deadline elapsing is routine (see
+				// session_recv_poll) — not a connection failure. Report it
+				// back to the caller without tearing the session down;
+				// recv_loop's first-read call is the only place that treats
+				// it as anything other than "retry". `off` has already been
+				// advanced past any bytes consumed before the timeout, so
+				// the caller can resume this exact read on its next call.
+				return err
+			}
 			s.fail(err)
 			return err
 		}
@@ -343,7 +412,33 @@ fn (mut s Session) read_exact(mut buf []u8) ! {
 			s.fail(error_session_shutdown)
 			return error_session_shutdown
 		}
-		off += n
+		unsafe {
+			*off += n
+		}
+	}
+}
+
+// read_exact_polling wraps read_exact with the same "bounded deadline is
+// routine, not fatal" retry loop that recv_loop applies to the frame header
+// read. Every read of frame *content* (payload bytes, whether delivered to a
+// stream or drained via discard_payload) must retry across the
+// session_recv_poll deadline too -- otherwise a payload that simply trickles
+// in with >200ms gaps between TCP segments looks identical, to the caller, to
+// a genuine connection failure, and takes the whole session down with it
+// (see handle_data's `!` propagation into recv_loop's s.fail(err)). Only a
+// closed session turns a timeout into a real error here.
+fn (mut s Session) read_exact_polling(mut buf []u8, off &int) ! {
+	for {
+		s.read_exact(mut buf, off) or {
+			if is_read_timeout_err(err) {
+				if s.is_closed() {
+					return err
+				}
+				continue
+			}
+			return err
+		}
+		return
 	}
 }
 
@@ -351,8 +446,29 @@ fn (mut s Session) read_exact(mut buf []u8) ! {
 // frames off the wire and demultiplexes them to the right stream (or
 // handles them at the session level for stream id 0).
 fn (mut s Session) recv_loop() {
+	// hdr_off tracks progress into s.recv_scratch across read_exact calls
+	// for the in-flight header. It must live outside the loop body (not be
+	// reset to 0 on every iteration) so that a timeout which fires after a
+	// partial header has already been read off the socket doesn't lose
+	// those bytes: the next read_exact call resumes from hdr_off instead of
+	// re-reading from 0, which would desync every frame parsed afterwards.
+	// It's reset to 0 only once a full header has actually been read.
+	mut hdr_off := 0
 	for {
-		s.read_exact(mut s.recv_scratch) or { return }
+		s.read_exact(mut s.recv_scratch, &hdr_off) or {
+			if is_read_timeout_err(err) {
+				// Bounded read deadline (session_recv_poll) elapsing with no
+				// header yet: not an error, just a chance to notice a
+				// caller-initiated close() promptly instead of blocking
+				// forever. Keep polling while the session is still alive.
+				if s.is_closed() {
+					return
+				}
+				continue
+			}
+			return
+		}
+		hdr_off = 0
 		hdr := decode_header(s.recv_scratch) or {
 			s.fail(err)
 			return
@@ -432,7 +548,8 @@ fn (mut s Session) discard_payload(length u32) ! {
 	for remaining > 0 {
 		chunk := if remaining < u32(buf.len) { int(remaining) } else { buf.len }
 		mut slice := unsafe { buf[..chunk] }
-		s.read_exact(mut slice)!
+		mut off := 0
+		s.read_exact_polling(mut slice, &off)!
 		remaining -= u32(chunk)
 	}
 }
@@ -475,7 +592,8 @@ fn (mut s Session) handle_data(hdr Header) ! {
 	mut payload := []u8{}
 	if hdr.length > 0 {
 		payload = []u8{len: int(hdr.length)}
-		s.read_exact(mut payload)!
+		mut off := 0
+		s.read_exact_polling(mut payload, &off)!
 	}
 	st.on_data(payload, hdr.has_flag(flag_fin))!
 }

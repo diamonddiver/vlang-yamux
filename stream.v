@@ -51,12 +51,11 @@ mut:
 	// recv_window is how many more payload bytes the peer is currently
 	// allowed to send us without waiting for a WindowUpdate from us.
 	recv_window u32
-	// window_capacity is this stream's configured initial window size,
-	// used to compute the "send WindowUpdate at half" threshold.
-	window_capacity u32
-	// pending_ack is bytes the application has read() off recv_buf since
-	// we last sent the peer a WindowUpdate.
-	pending_ack u32
+	// max is this stream's configured max window size (Config's
+	// max_stream_window_size). Mirrors go-yamux's sendWindowUpdate, which
+	// computes the WindowUpdate delta and "send at half" threshold against
+	// the configured max, not the initial window — see read() below.
+	max u32
 
 	// recv_buf holds bytes decoded off the wire but not yet returned to
 	// the application via read().
@@ -90,11 +89,11 @@ pub fn (st Stream) id() u32 {
 // the session's reader thread accepting an inbound SYN.
 fn new_stream(id u32, session &Session) &Stream {
 	return &Stream{
-		id:              id
-		session:         session
-		send_window:     session.cfg.initial_stream_window_size
-		recv_window:     session.cfg.initial_stream_window_size
-		window_capacity: session.cfg.initial_stream_window_size
+		id:          id
+		session:     session
+		send_window: session.cfg.initial_stream_window_size
+		recv_window: session.cfg.initial_stream_window_size
+		max:         session.cfg.max_stream_window_size
 	}
 }
 
@@ -231,13 +230,25 @@ pub fn (mut st Stream) read(mut buf []u8) !int {
 				st.recv_buf = st.recv_buf[st.recv_off..].clone()
 				st.recv_off = 0
 			}
-			st.pending_ack += u32(n)
-			half := st.window_capacity / 2
+			// Mirrors go-yamux's sendWindowUpdate: delta is how much
+			// additional window we can grant the peer given how much
+			// unread data (buf_len) is still sitting in recv_buf. Only
+			// sent once it reaches at least half of max, to avoid
+			// WindowUpdate chatter on every small read().
+			buf_len := u32(st.recv_buf.len - st.recv_off)
+			max := st.max
 			mut delta := u32(0)
-			if st.pending_ack >= half {
-				delta = st.pending_ack
-				st.pending_ack = 0
-				st.recv_window += delta
+			if buf_len <= max && st.recv_window <= max - buf_len {
+				// Guards the subtraction below against underflow, which the
+				// unguarded Go formula is theoretically exposed to (a
+				// legitimate peer never drives buf_len/recv_window out of
+				// range here, but a malformed/pathological one might): clamp
+				// to "no window update" rather than wrap.
+				candidate := (max - buf_len) - st.recv_window
+				if candidate >= max / 2 {
+					delta = candidate
+					st.recv_window += delta
+				}
 			}
 			st.mu.unlock()
 			if delta > 0 {
@@ -247,8 +258,7 @@ pub fn (mut st Stream) read(mut buf []u8) !int {
 				// Session.fail) — the error is not silently dropped, it
 				// becomes the session's terminal error and will be
 				// returned to every subsequent call.
-				st.session.send_frame(new_header(type_window_update, 0, st.id, delta),
-					[]u8{}) or {}
+				st.session.send_frame(new_header(type_window_update, 0, st.id, delta), []u8{}) or {}
 			}
 			return n
 		}

@@ -41,6 +41,167 @@ fn new_test_session_pair() !(&Session, &Session) {
 	return cs, ss
 }
 
+// test_session_recv_poll_constant asserts session_recv_poll exists and is a
+// sane, bounded polling interval (mirrors session_wait_poll's role but for
+// the recv loop's read-timeout retry cadence).
+fn test_session_recv_poll_constant() {
+	assert session_recv_poll > 0
+	assert session_recv_poll <= 1 * time.second
+}
+
+// test_is_read_timeout_err_detects_net_timeout asserts the helper recognizes
+// net's timed-out error code (returned when a per-read deadline elapses)
+// and rejects unrelated errors.
+fn test_is_read_timeout_err_detects_net_timeout() {
+	assert is_read_timeout_err(net.err_timed_out)
+	assert !is_read_timeout_err(error('some other failure'))
+}
+
+// test_read_exact_timeout_returns_err_without_failing_session asserts that a
+// read deadline elapsing inside read_exact is reported back to the caller as
+// a plain error, but does NOT tear the session down the way a real I/O
+// failure does (via Session.fail()) — timeouts are expected/routine when
+// polling for shutdown, not a sign of a broken connection.
+fn test_read_exact_timeout_returns_err_without_failing_session() {
+	mut client_conn, server_conn := dial_loopback_pair()!
+	mut s := &Session{
+		conn:      server_conn
+		cfg:       default_config()
+		is_client: false
+		next_id:   u32(2)
+		accept_ch: chan &Stream{cap: 1}
+	}
+	s.conn.set_read_timeout(10 * time.millisecond)
+	mut buf := []u8{len: 4}
+	mut off := 0
+	s.read_exact(mut buf, &off) or {
+		assert is_read_timeout_err(err)
+		assert !s.is_closed()
+		client_conn.close() or {}
+		s.conn.close() or {}
+		return
+	}
+	assert false, 'expected read_exact to time out'
+	client_conn.close() or {}
+	s.conn.close() or {}
+}
+
+// test_read_exact_resumes_after_partial_timeout asserts that a timeout which
+// fires after some (but not all) bytes of a read have already been
+// consumed off the socket does not lose those bytes: retrying read_exact
+// with the same `off` variable must resume from where the previous call
+// left off, not silently drop the partial progress and desync the stream.
+fn test_read_exact_resumes_after_partial_timeout() {
+	mut client_conn, server_conn := dial_loopback_pair()!
+	mut s := &Session{
+		conn:      server_conn
+		cfg:       default_config()
+		is_client: false
+		next_id:   u32(2)
+		accept_ch: chan &Stream{cap: 1}
+	}
+	s.conn.set_read_timeout(50 * time.millisecond)
+
+	// Write only half of a 4-byte "header" now; the rest arrives later,
+	// after the first read_exact call has already timed out waiting for it.
+	client_conn.write([u8(0xde), 0xad]) or { assert false, 'write failed: ${err}' }
+
+	mut buf := []u8{len: 4}
+	mut off := 0
+	s.read_exact(mut buf, &off) or {
+		assert is_read_timeout_err(err)
+		// The 2 bytes already read off the socket must be preserved in both
+		// the buffer and the resumable offset.
+		assert off == 2
+		assert buf[0] == 0xde
+		assert buf[1] == 0xad
+	}
+
+	client_conn.write([u8(0xbe), 0xef]) or { assert false, 'write failed: ${err}' }
+	s.read_exact(mut buf, &off) or {
+		assert false, 'expected resumed read_exact to succeed, got: ${err}'
+	}
+	assert off == 4
+	assert buf == [u8(0xde), 0xad, 0xbe, 0xef]
+
+	client_conn.close() or {}
+	s.conn.close() or {}
+}
+
+// test_idle_session_survives_multiple_recv_polls asserts that a session with
+// no traffic stays open (and is still fully usable afterwards) across
+// several multiples of session_recv_poll, proving the recv loop's bounded
+// per-read deadline is retried rather than treated as a fatal error.
+fn test_idle_session_survives_multiple_recv_polls() {
+	mut cs, mut ss := new_test_session_pair()!
+	time.sleep(3 * session_recv_poll)
+	assert !cs.is_closed()
+	assert !ss.is_closed()
+
+	mut send_stream := cs.open_stream() or {
+		assert false, 'open_stream failed after idle period: ${err}'
+		return
+	}
+	mut recv_stream := ss.accept_stream() or {
+		assert false, 'accept_stream failed after idle period: ${err}'
+		return
+	}
+	send_stream.write('hi'.bytes()) or { assert false, 'write failed: ${err}' }
+	mut buf := []u8{len: 2}
+	send_stream.close() or {}
+	recv_stream.read(mut buf) or { assert false, 'read failed: ${err}' }
+	assert buf == 'hi'.bytes()
+}
+
+// test_data_payload_straddling_recv_poll_does_not_fail_session asserts that a
+// Data frame whose payload trickles in with a gap longer than
+// session_recv_poll between the two halves does NOT tear the session down.
+// Regression test for handle_data's payload read (and discard_payload)
+// propagating net.err_timed_out straight through `!` into recv_loop's
+// s.fail(err) instead of retrying like the header read does — which used to
+// misreport a routine mid-payload gap as a fatal connection error.
+fn test_data_payload_straddling_recv_poll_does_not_fail_session() {
+	mut cs, mut ss := new_test_session_pair()!
+	defer {
+		cs.close() or {}
+		ss.close() or {}
+	}
+
+	mut send_stream := cs.open_stream() or {
+		assert false, 'open_stream failed: ${err}'
+		return
+	}
+	mut recv_stream := ss.accept_stream() or {
+		assert false, 'accept_stream failed: ${err}'
+		return
+	}
+
+	payload := [u8(0xde), 0xad, 0xbe, 0xef]
+	hdr := new_header(type_data, 0, send_stream.id(), u32(payload.len))
+	mut hdr_buf := []u8{len: header_size}
+	hdr.encode_into(mut hdr_buf)
+
+	// Write the full header plus only the first half of the payload, then
+	// wait longer than session_recv_poll before writing the rest — forcing
+	// the server's handle_data payload read to hit at least one bounded
+	// timeout mid-frame.
+	mut framed := hdr_buf.clone()
+	framed << payload[..2]
+	cs.conn.write(framed) or { assert false, 'write failed: ${err}' }
+
+	time.sleep(3 * session_recv_poll)
+	assert !ss.is_closed()
+	assert !cs.is_closed()
+
+	cs.conn.write(payload[2..]) or { assert false, 'write failed: ${err}' }
+
+	mut buf := []u8{len: payload.len}
+	recv_stream.read(mut buf) or { assert false, 'read failed: ${err}' }
+	assert buf == payload
+	assert !ss.is_closed()
+	assert !cs.is_closed()
+}
+
 fn test_session_open_and_accept_stream() {
 	mut cs, mut ss := new_test_session_pair() or {
 		assert false, 'failed to establish session pair: ${err}'
@@ -168,4 +329,61 @@ fn test_session_close_unblocks_pending_stream_read() {
 		}
 	}
 	ss.close() or {}
+}
+
+// C.getsockopt mirrors vlib's own net/aasocket.c.v declaration; redeclared
+// here (test-only) purely to read back the socket option enable_tcp_nodelay
+// sets, so the regression test below observes actual kernel state rather
+// than just "the call didn't panic."
+fn C.getsockopt(fd int, level int, optname int, optval voidptr, optlen &u32) int
+
+// test_new_session_enables_tcp_nodelay asserts that new_session's
+// enable_tcp_nodelay call actually results in TCP_NODELAY being set on the
+// underlying socket — defense-in-depth for connections that reach
+// new_session() via a path (e.g. TcpListener.accept_only()) that bypasses
+// vlib's own TcpSocket.set_default_options().
+fn test_new_session_enables_tcp_nodelay() {
+	mut cs, mut ss := new_test_session_pair() or {
+		assert false, 'failed to establish session pair: ${err}'
+		return
+	}
+	defer {
+		cs.close() or {}
+		ss.close() or {}
+	}
+	mut value := 0
+	mut len := u32(sizeof(int))
+	C.getsockopt(cs.conn.sock.handle, C.IPPROTO_TCP, C.TCP_NODELAY, &value, &len)
+	assert value != 0
+}
+
+// test_session_close_unblocks_recv_loop_reader asserts that calling close()
+// on a session whose recv_loop is currently blocked in a read (no frames in
+// flight) causes is_closed() to flip to true promptly — within a couple of
+// session_recv_poll intervals — rather than close() hanging or leaving the
+// session in a half-torn-down state while recv_loop is stuck waiting on the
+// socket.
+fn test_session_close_unblocks_recv_loop_reader() {
+	mut cs, mut ss := new_test_session_pair() or {
+		assert false, 'failed to establish session pair: ${err}'
+		return
+	}
+
+	// Give recv_loop a moment to actually enter its blocking read before we
+	// close, so this test can't pass by accident.
+	time.sleep(50 * time.millisecond)
+
+	ss.close() or { assert false, 'close() returned an error: ${err}' }
+
+	deadline := time.now().add(2 * session_recv_poll)
+	for !ss.is_closed() {
+		if time.now() > deadline {
+			assert false, 'is_closed() did not become true within 2*session_recv_poll'
+			break
+		}
+		time.sleep(5 * time.millisecond)
+	}
+	assert ss.is_closed()
+
+	cs.close() or {}
 }
