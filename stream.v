@@ -230,11 +230,20 @@ pub fn (mut st Stream) read(mut buf []u8) !int {
 				st.recv_buf = st.recv_buf[st.recv_off..].clone()
 				st.recv_off = 0
 			}
-			// Mirrors go-yamux's sendWindowUpdate: delta is how much
-			// additional window we can grant the peer given how much
-			// unread data (buf_len) is still sitting in recv_buf. Only
-			// sent once it reaches at least half of max, to avoid
-			// WindowUpdate chatter on every small read().
+			// Mirrors go-yamux's sendWindowUpdate formula and ceiling:
+			// delta = (max - buf_len) - recv_window, sent once it reaches
+			// at least half of max, to avoid WindowUpdate chatter on every
+			// small read(). Unlike go-yamux, `max` here is the statically
+			// configured max_stream_window_size with no RTT/epoch
+			// autotuning that grows it gradually — so with defaults
+			// (initial 256KB, max 16MB) the very first read that drains
+			// recv_buf can already compute a candidate >= max/2 and jump
+			// recv_window straight to ~max. Net effect: a peer can buffer
+			// up to max_stream_window_size unread bytes per stream (and
+			// N * max across N concurrent streams) almost immediately, not
+			// only after sustained throughput — size
+			// max_stream_window_size with that per-stream and aggregate
+			// memory footprint in mind.
 			buf_len := u32(st.recv_buf.len - st.recv_off)
 			max := st.max
 			mut delta := u32(0)
