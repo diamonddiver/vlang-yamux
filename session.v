@@ -94,7 +94,7 @@ fn new_session(conn net.TcpConn, cfg Config, is_client bool) !&Session {
 	// conn (via Session.close()) is what unblocks it. Writes are bounded
 	// by connection_write_timeout so a stalled peer can't hang a writer
 	// forever.
-	c.set_read_timeout(net.infinite_timeout)
+	c.set_read_timeout(session_recv_poll)
 	c.set_write_timeout(cfg.connection_write_timeout)
 	mut start_id := u32(1)
 	if !is_client {
@@ -350,6 +350,14 @@ fn (mut s Session) read_exact(mut buf []u8) ! {
 	for off < buf.len {
 		mut chunk := unsafe { buf[off..] }
 		n := s.conn.read(mut chunk) or {
+			if is_read_timeout_err(err) {
+				// A per-read deadline elapsing is routine (see
+				// session_recv_poll) — not a connection failure. Report it
+				// back to the caller without tearing the session down;
+				// recv_loop's first-read call is the only place that treats
+				// it as anything other than "retry".
+				return err
+			}
 			s.fail(err)
 			return err
 		}
@@ -366,7 +374,19 @@ fn (mut s Session) read_exact(mut buf []u8) ! {
 // handles them at the session level for stream id 0).
 fn (mut s Session) recv_loop() {
 	for {
-		s.read_exact(mut s.recv_scratch) or { return }
+		s.read_exact(mut s.recv_scratch) or {
+			if is_read_timeout_err(err) {
+				// Bounded read deadline (session_recv_poll) elapsing with no
+				// header yet: not an error, just a chance to notice a
+				// caller-initiated close() promptly instead of blocking
+				// forever. Keep polling while the session is still alive.
+				if s.is_closed() {
+					return
+				}
+				continue
+			}
+			return
+		}
 		hdr := decode_header(s.recv_scratch) or {
 			s.fail(err)
 			return

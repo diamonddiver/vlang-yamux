@@ -57,6 +57,59 @@ fn test_is_read_timeout_err_detects_net_timeout() {
 	assert !is_read_timeout_err(error('some other failure'))
 }
 
+// test_read_exact_timeout_returns_err_without_failing_session asserts that a
+// read deadline elapsing inside read_exact is reported back to the caller as
+// a plain error, but does NOT tear the session down the way a real I/O
+// failure does (via Session.fail()) — timeouts are expected/routine when
+// polling for shutdown, not a sign of a broken connection.
+fn test_read_exact_timeout_returns_err_without_failing_session() {
+	mut client_conn, server_conn := dial_loopback_pair()!
+	mut s := &Session{
+		conn:      server_conn
+		cfg:       default_config()
+		is_client: false
+		next_id:   u32(2)
+		accept_ch: chan &Stream{cap: 1}
+	}
+	s.conn.set_read_timeout(10 * time.millisecond)
+	mut buf := []u8{len: 4}
+	s.read_exact(mut buf) or {
+		assert is_read_timeout_err(err)
+		assert !s.is_closed()
+		client_conn.close() or {}
+		s.conn.close() or {}
+		return
+	}
+	assert false, 'expected read_exact to time out'
+	client_conn.close() or {}
+	s.conn.close() or {}
+}
+
+// test_idle_session_survives_multiple_recv_polls asserts that a session with
+// no traffic stays open (and is still fully usable afterwards) across
+// several multiples of session_recv_poll, proving the recv loop's bounded
+// per-read deadline is retried rather than treated as a fatal error.
+fn test_idle_session_survives_multiple_recv_polls() {
+	mut cs, mut ss := new_test_session_pair()!
+	time.sleep(3 * session_recv_poll)
+	assert !cs.is_closed()
+	assert !ss.is_closed()
+
+	mut send_stream := cs.open_stream() or {
+		assert false, 'open_stream failed after idle period: ${err}'
+		return
+	}
+	mut recv_stream := ss.accept_stream() or {
+		assert false, 'accept_stream failed after idle period: ${err}'
+		return
+	}
+	send_stream.write('hi'.bytes()) or { assert false, 'write failed: ${err}' }
+	mut buf := []u8{len: 2}
+	send_stream.close() or {}
+	recv_stream.read(mut buf) or { assert false, 'read failed: ${err}' }
+	assert buf == 'hi'.bytes()
+}
+
 fn test_session_open_and_accept_stream() {
 	mut cs, mut ss := new_test_session_pair() or {
 		assert false, 'failed to establish session pair: ${err}'
