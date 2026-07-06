@@ -330,3 +330,34 @@ fn test_session_close_unblocks_pending_stream_read() {
 	}
 	ss.close() or {}
 }
+
+// test_session_close_unblocks_recv_loop_reader asserts that calling close()
+// on a session whose recv_loop is currently blocked in a read (no frames in
+// flight) causes is_closed() to flip to true promptly — within a couple of
+// session_recv_poll intervals — rather than close() hanging or leaving the
+// session in a half-torn-down state while recv_loop is stuck waiting on the
+// socket.
+fn test_session_close_unblocks_recv_loop_reader() {
+	mut cs, mut ss := new_test_session_pair() or {
+		assert false, 'failed to establish session pair: ${err}'
+		return
+	}
+
+	// Give recv_loop a moment to actually enter its blocking read before we
+	// close, so this test can't pass by accident.
+	time.sleep(50 * time.millisecond)
+
+	ss.close() or { assert false, 'close() returned an error: ${err}' }
+
+	deadline := time.now().add(2 * session_recv_poll)
+	for !ss.is_closed() {
+		if time.now() > deadline {
+			assert false, 'is_closed() did not become true within 2*session_recv_poll'
+			break
+		}
+		time.sleep(5 * time.millisecond)
+	}
+	assert ss.is_closed()
+
+	cs.close() or {}
+}
