@@ -1,0 +1,7 @@
+*.exe
+*.o
+*.so
+.v_cache/
+/out/
+examples/echo/server
+examples/echo/client
