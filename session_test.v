@@ -331,6 +331,32 @@ fn test_session_close_unblocks_pending_stream_read() {
 	ss.close() or {}
 }
 
+// C.getsockopt mirrors vlib's own net/aasocket.c.v declaration; redeclared
+// here (test-only) purely to read back the socket option enable_tcp_nodelay
+// sets, so the regression test below observes actual kernel state rather
+// than just "the call didn't panic."
+fn C.getsockopt(fd int, level int, optname int, optval voidptr, optlen &u32) int
+
+// test_new_session_enables_tcp_nodelay asserts that new_session's
+// enable_tcp_nodelay call actually results in TCP_NODELAY being set on the
+// underlying socket — defense-in-depth for connections that reach
+// new_session() via a path (e.g. TcpListener.accept_only()) that bypasses
+// vlib's own TcpSocket.set_default_options().
+fn test_new_session_enables_tcp_nodelay() {
+	mut cs, mut ss := new_test_session_pair() or {
+		assert false, 'failed to establish session pair: ${err}'
+		return
+	}
+	defer {
+		cs.close() or {}
+		ss.close() or {}
+	}
+	mut value := 0
+	mut len := u32(sizeof(int))
+	C.getsockopt(cs.conn.sock.handle, C.IPPROTO_TCP, C.TCP_NODELAY, &value, &len)
+	assert value != 0
+}
+
 // test_session_close_unblocks_recv_loop_reader asserts that calling close()
 // on a session whose recv_loop is currently blocked in a read (no frames in
 // flight) causes is_closed() to flip to true promptly — within a couple of

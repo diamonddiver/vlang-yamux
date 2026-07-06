@@ -37,6 +37,37 @@ fn is_read_timeout_err(err IError) bool {
 	return err.code() == net.err_timed_out_code
 }
 
+// C.setsockopt is already declared (identically) by vlib's own net module
+// (net/aasocket.c.v) but not exported outside it, so it's redeclared here to
+// call directly. See enable_tcp_nodelay's doc comment for why this is needed
+// at all.
+fn C.setsockopt(fd int, level int, optname int, optval voidptr, optlen u32) int
+
+// enable_tcp_nodelay best-effort disables Nagle's algorithm on conn's
+// underlying socket. This is defense-in-depth, not the primary mechanism:
+// net.dial_tcp() and TcpListener.accept() already set TCP_NODELAY via
+// vlib's TcpSocket.set_default_options(). The gap this covers is
+// TcpListener.accept_only(), which skips set_sock() (and therefore
+// set_default_options()) entirely — a conn obtained that way would
+// otherwise silently keep Nagle's algorithm enabled, adding latency to
+// yamux's small control frames (window updates, pings). Failure here is
+// deliberately swallowed: a session must still function correctly (just
+// with that added latency) if the underlying platform/socket doesn't
+// support this option, so it must not be treated as fatal to session setup.
+//
+// Takes the socket handle explicitly (rather than a *net.TcpConn) because
+// vlib's TcpConn stores the real fd in two different places depending on how
+// the conn was constructed: dial_tcp()/accept() populate conn.sock.handle
+// (every actual read/write goes through c.sock.handle, per tcp.c.v), while
+// only accept_only() populates the top-level conn.handle instead — callers
+// must pass whichever field is actually populated for their conn.
+fn enable_tcp_nodelay(handle int) {
+	value := 1
+	unsafe {
+		C.setsockopt(handle, C.IPPROTO_TCP, C.TCP_NODELAY, &value, sizeof(int))
+	}
+}
+
 // max_safe_frame_length is the largest Data-frame Length value this
 // implementation will accept off the wire. hdr.length is a full u32 as
 // decoded from the wire, but V's `int` is 32-bit signed: casting any value
@@ -65,7 +96,7 @@ mut:
 
 	accept_ch chan &Stream
 
-	write_mu     &sync.Mutex = sync.new_mutex()
+	write_mu &sync.Mutex = sync.new_mutex()
 	// send_scratch is a reusable header+payload scratch buffer for
 	// send_frame, avoiding a per-frame allocation and letting header+payload
 	// go out in a single conn.write() call. Guarded by write_mu (grown, not
@@ -96,6 +127,13 @@ fn new_session(conn net.TcpConn, cfg Config, is_client bool) !&Session {
 	// forever.
 	c.set_read_timeout(session_recv_poll)
 	c.set_write_timeout(cfg.connection_write_timeout)
+	// Defense-in-depth: see enable_tcp_nodelay's doc comment for why this is
+	// needed even though most callers already get TCP_NODELAY for free from
+	// vlib's own dial_tcp()/accept(). c.sock.handle (not the top-level
+	// c.handle field) is the fd vlib's own read/write path actually uses for
+	// every conn constructed via dial_tcp()/accept() — see that comment for
+	// the one exception (accept_only()).
+	enable_tcp_nodelay(c.sock.handle)
 	mut start_id := u32(1)
 	if !is_client {
 		start_id = u32(2)
