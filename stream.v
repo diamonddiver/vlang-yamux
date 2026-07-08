@@ -219,9 +219,7 @@ pub fn (mut st Stream) read(mut buf []u8) !int {
 			if avail < n {
 				n = avail
 			}
-			for i in 0 .. n {
-				buf[i] = st.recv_buf[st.recv_off + i]
-			}
+			copy(mut buf, st.recv_buf[st.recv_off..st.recv_off + n])
 			st.recv_off += n
 			if st.recv_off == st.recv_buf.len {
 				// Fully drained: reset to an empty buffer rather than

@@ -127,6 +127,13 @@ See `examples/echo/server.v` for this pattern: it `spawn`s a handler per accepte
 (each wrapping the conn in its own `Session`), and within that, `spawn`s a handler per accepted
 stream.
 
+## Performance
+
+Build consumers with **`v -prod`** — V's default (debug) build keeps bounds-checking on,
+which is a real throughput tax on the hot copy paths. A single stream sustains **~1.3 GB/s**
+on loopback in a `-prod` build (~1.2 GB/s even in a debug build). Measure it yourself with
+`v -prod test bench_test.v`, which also acts as a regression guard against the copy hot paths.
+
 ## Development
 
 ```

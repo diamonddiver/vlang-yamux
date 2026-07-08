@@ -409,8 +409,8 @@ fn (mut s Session) send_frame(hdr Header, payload []u8) ! {
 		s.send_scratch = []u8{len: total}
 	}
 	hdr.encode_into(mut s.send_scratch)
-	for i in 0 .. payload.len {
-		s.send_scratch[header_size + i] = payload[i]
+	if payload.len > 0 {
+		copy(mut s.send_scratch[header_size..total], payload)
 	}
 	s.conn.write(s.send_scratch[..total]) or {
 		s.fail(err)
