@@ -77,6 +77,33 @@ fn enable_tcp_nodelay(handle int) {
 	}
 }
 
+// socket_buffer_size is the SO_SNDBUF/SO_RCVBUF value best-effort requested
+// on a session's socket. Linux's default (~208KB after the kernel's
+// well-known doubling of the requested value) is often the limiting factor
+// for throughput on anything but a low bandwidth-delay-product link, well
+// below what a single yamux connection carrying multiple flow-controlled
+// streams can usefully push. 1MB is a modest bump — enough to stop the
+// socket buffer from being the bottleneck ahead of yamux's own per-stream
+// windows — without requesting so much that many concurrent sessions on one
+// host add up to significant kernel memory pressure.
+const socket_buffer_size = 1024 * 1024
+
+// tune_socket_buffers best-effort raises the socket's send/receive buffer
+// sizes at handle. Same rationale and same swallow-failure contract as
+// enable_tcp_nodelay: a session must still function correctly (just with
+// the platform's default buffer sizes, possibly capping throughput) if the
+// underlying platform refuses or clamps this option, so it must not be
+// treated as fatal to session setup. The kernel only ever grows a socket
+// buffer via SO_SNDBUF/SO_RCVBUF (never shrinks below its own minimum), so
+// requesting a larger-than-default size here is always safe to attempt.
+fn tune_socket_buffers(handle int) {
+	value := socket_buffer_size
+	unsafe {
+		C.setsockopt(handle, C.SOL_SOCKET, C.SO_SNDBUF, &value, sizeof(int))
+		C.setsockopt(handle, C.SOL_SOCKET, C.SO_RCVBUF, &value, sizeof(int))
+	}
+}
+
 // max_safe_frame_length is the largest Data-frame Length value this
 // implementation will accept off the wire. hdr.length is a full u32 as
 // decoded from the wire, but V's `int` is 32-bit signed: casting any value
@@ -119,6 +146,29 @@ mut:
 	closed    bool
 	close_err IError = none
 
+	// recv_thread/keepalive_thread are the handles for new_session's
+	// background threads, retained so close() can join them: without this,
+	// close() returning gave no guarantee that recv_loop (still reading the
+	// now-closed conn) or keepalive_loop had actually exited yet. Only
+	// close() (the public, application-initiated shutdown path — never
+	// called from recv_loop or keepalive_loop themselves) waits on them;
+	// fail() and close_with() must stay non-blocking here since they can run
+	// on recv_loop's own thread, and joining it from itself would deadlock.
+	recv_thread      thread
+	keepalive_thread thread
+	// join_mu/threads_joined guard against a second concurrent close() call
+	// double-joining recv_thread/keepalive_thread: close_with()'s "already
+	// closed" early return gives every concurrent close() caller a success
+	// result, not just the first, so without this guard two threads calling
+	// close() at the same time would both call thread.wait() (pthread_join
+	// under the hood) on the same handle — undefined behavior per POSIX.
+	// Serializing on join_mu means only the first caller actually joins;
+	// every other concurrent caller blocks on the mutex until that join has
+	// completed, then sees threads_joined and returns — so all callers still
+	// get close()'s documented "threads have exited" guarantee.
+	join_mu       &sync.Mutex = sync.new_mutex()
+	threads_joined bool
+
 	ping_id  u32
 	pings    map[u32]chan bool
 	pings_mu &sync.Mutex = sync.new_mutex()
@@ -145,8 +195,10 @@ fn new_session(conn net.TcpConn, cfg Config, is_client bool) !&Session {
 	// read/write through, while accept_only() conns (before any later
 	// set_sock()) instead only populate the top-level c.handle.
 	enable_tcp_nodelay(c.sock.handle)
+	tune_socket_buffers(c.sock.handle)
 	if c.handle != 0 && c.handle != c.sock.handle {
 		enable_tcp_nodelay(c.handle)
+		tune_socket_buffers(c.handle)
 	}
 	mut start_id := u32(1)
 	if !is_client {
@@ -159,9 +211,9 @@ fn new_session(conn net.TcpConn, cfg Config, is_client bool) !&Session {
 		next_id:   start_id
 		accept_ch: chan &Stream{cap: cfg.accept_backlog}
 	}
-	spawn s.recv_loop()
+	s.recv_thread = spawn s.recv_loop()
 	if cfg.enable_keepalive {
-		spawn s.keepalive_loop()
+		s.keepalive_thread = spawn s.keepalive_loop()
 	}
 	return s
 }
@@ -679,15 +731,26 @@ fn (mut s Session) ping_id_mu_next() ! {
 	}
 }
 
+// protocol_error_codes lists the .code() of every error that represents a
+// protocol violation by the peer, as opposed to a local I/O failure or an
+// ordinary shutdown. Classification is by numeric code (see errors.v), not
+// by comparing .msg() text: a message is for humans and isn't a stable
+// identity to match on.
+const protocol_error_codes = [
+	error_short_header.code(),
+	error_invalid_version.code(),
+	error_recv_window_exceeded.code(),
+	error_send_window_overflow.code(),
+	error_duplicate_stream.code(),
+	error_unexpected_frame_type.code(),
+]!
+
 // go_away_code_for classifies a failure cause for the GoAway frame's error
 // code: protocol violations by the peer (bad header, window/id violations,
 // unexpected frame type) get go_away_protocol_error; everything else
 // (local I/O errors, session shutdown) gets go_away_internal_error.
 fn go_away_code_for(cause IError) u32 {
-	msg := cause.msg()
-	if msg == error_short_header.msg() || msg == error_invalid_version.msg()
-		|| msg == error_recv_window_exceeded.msg() || msg == error_send_window_overflow.msg()
-		|| msg == error_duplicate_stream.msg() || msg == error_unexpected_frame_type.msg() {
+	if cause.code() in protocol_error_codes {
 		return go_away_protocol_error
 	}
 	return go_away_internal_error
@@ -701,7 +764,7 @@ fn go_away_code_for(cause IError) u32 {
 // classified the same way fail() would classify a comparable failure, rather
 // than always claiming a normal shutdown regardless of cause.
 fn go_away_code_for_close(cause IError) u32 {
-	if cause.msg() == error_session_shutdown.msg() {
+	if cause.code() == error_session_shutdown.code() {
 		return go_away_normal
 	}
 	return go_away_code_for(cause)
@@ -770,7 +833,22 @@ fn (mut s Session) close_with(cause IError) ! {
 // close gracefully shuts the session down: sends a best-effort GoAway,
 // closes the underlying connection, resets every open stream, and causes
 // any thread blocked in accept_stream()/Stream.read()/Stream.write() to
-// unblock with error_session_shutdown.
+// unblock with error_session_shutdown. Does not return until the session's
+// background recv_loop (and keepalive_loop, if enabled) have actually
+// exited, so a caller that has close()'d a session can rely on nothing else
+// touching its underlying connection afterwards.
 pub fn (mut s Session) close() ! {
 	s.close_with(error_session_shutdown)!
+	s.join_mu.@lock()
+	defer {
+		s.join_mu.unlock()
+	}
+	if s.threads_joined {
+		return
+	}
+	s.threads_joined = true
+	s.recv_thread.wait()
+	if s.cfg.enable_keepalive {
+		s.keepalive_thread.wait()
+	}
 }

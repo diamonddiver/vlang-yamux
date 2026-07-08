@@ -5,5 +5,6 @@ Module {
 	license: 'MIT'
 	author: 'diamonddiver'
 	repo_url: 'https://github.com/diamonddiver/vlang-yamux'
+	homepage: 'https://github.com/diamonddiver/vlang-yamux'
 	dependencies: []
 }

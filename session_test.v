@@ -392,3 +392,297 @@ fn test_session_close_unblocks_recv_loop_reader() {
 
 	cs.close() or {}
 }
+
+// test_recv_loop_rejects_oversized_frame_length asserts that a Data frame
+// header whose length exceeds max_safe_frame_length is rejected before any
+// allocation or read is attempted (see max_safe_frame_length's doc comment
+// for the int-overflow this guards against), rather than desyncing the
+// frame stream or hanging trying to read a payload that was never sent.
+fn test_recv_loop_rejects_oversized_frame_length() {
+	mut cs, mut ss := new_test_session_pair() or {
+		assert false, 'failed to establish session pair: ${err}'
+		return
+	}
+	defer {
+		cs.close() or {}
+	}
+
+	send_stream := cs.open_stream() or {
+		assert false, 'open_stream failed: ${err}'
+		return
+	}
+	ss.accept_stream() or {
+		assert false, 'accept_stream failed: ${err}'
+		return
+	}
+
+	hdr := new_header(type_data, 0, send_stream.id(), max_safe_frame_length + 1)
+	cs.conn.write(hdr.encode()) or { assert false, 'write failed: ${err}' }
+
+	deadline := time.now().add(2 * time.second)
+	for !ss.is_closed() {
+		if time.now() > deadline {
+			assert false, 'receiving session did not fail on oversized frame length'
+			break
+		}
+		time.sleep(5 * time.millisecond)
+	}
+	assert ss.close_error().code() == error_recv_window_exceeded.code()
+}
+
+// test_recv_loop_rejects_data_exceeding_recv_window asserts that a Data
+// frame carrying more payload bytes than the stream's granted recv_window
+// allows is rejected as error_recv_window_exceeded, a flow-control protocol
+// violation by the peer.
+fn test_recv_loop_rejects_data_exceeding_recv_window() {
+	mut cs, mut ss := new_test_session_pair() or {
+		assert false, 'failed to establish session pair: ${err}'
+		return
+	}
+	defer {
+		cs.close() or {}
+	}
+
+	send_stream := cs.open_stream() or {
+		assert false, 'open_stream failed: ${err}'
+		return
+	}
+	mut recv_stream := ss.accept_stream() or {
+		assert false, 'accept_stream failed: ${err}'
+		return
+	}
+
+	// Shrink the granted window directly (bypassing validate_config's floor,
+	// which exists to protect real peers from negotiating a pathologically
+	// tiny window) so this test can send a small, fast Data frame that still
+	// legitimately exceeds it.
+	recv_stream.recv_window = 4
+
+	payload := []u8{len: 10}
+	hdr := new_header(type_data, 0, send_stream.id(), u32(payload.len))
+	mut framed := hdr.encode()
+	framed << payload
+	cs.conn.write(framed) or { assert false, 'write failed: ${err}' }
+
+	deadline := time.now().add(2 * time.second)
+	for !ss.is_closed() {
+		if time.now() > deadline {
+			assert false, 'receiving session did not fail on over-window Data frame'
+			break
+		}
+		time.sleep(5 * time.millisecond)
+	}
+	assert ss.close_error().code() == error_recv_window_exceeded.code()
+}
+
+// test_recv_loop_rejects_send_window_overflow asserts that a WindowUpdate
+// delta which would overflow the stream's send_window u32 counter is
+// rejected as error_send_window_overflow instead of silently wrapping.
+fn test_recv_loop_rejects_send_window_overflow() {
+	mut cs, mut ss := new_test_session_pair() or {
+		assert false, 'failed to establish session pair: ${err}'
+		return
+	}
+	defer {
+		ss.close() or {}
+	}
+
+	mut send_stream := cs.open_stream() or {
+		assert false, 'open_stream failed: ${err}'
+		return
+	}
+	ss.accept_stream() or {
+		assert false, 'accept_stream failed: ${err}'
+		return
+	}
+
+	// Push the client-side stream's send_window to the top of its u32 range
+	// so even the smallest legal WindowUpdate delta (1) overflows it.
+	send_stream.send_window = max_u32
+
+	hdr := new_header(type_window_update, 0, send_stream.id(), 1)
+	ss.conn.write(hdr.encode()) or { assert false, 'write failed: ${err}' }
+
+	deadline := time.now().add(2 * time.second)
+	for !cs.is_closed() {
+		if time.now() > deadline {
+			assert false, 'sending session did not fail on send-window overflow'
+			break
+		}
+		time.sleep(5 * time.millisecond)
+	}
+	assert cs.close_error().code() == error_send_window_overflow.code()
+}
+
+// test_recv_loop_rejects_duplicate_stream_syn asserts that a second SYN for
+// a stream id already present in the session's stream table is rejected as
+// error_duplicate_stream rather than silently clobbering the existing entry.
+fn test_recv_loop_rejects_duplicate_stream_syn() {
+	mut cs, mut ss := new_test_session_pair() or {
+		assert false, 'failed to establish session pair: ${err}'
+		return
+	}
+	defer {
+		cs.close() or {}
+	}
+
+	send_stream := cs.open_stream() or {
+		assert false, 'open_stream failed: ${err}'
+		return
+	}
+	ss.accept_stream() or {
+		assert false, 'accept_stream failed: ${err}'
+		return
+	}
+
+	hdr := new_header(type_window_update, flag_syn, send_stream.id(), 0)
+	cs.conn.write(hdr.encode()) or { assert false, 'write failed: ${err}' }
+
+	deadline := time.now().add(2 * time.second)
+	for !ss.is_closed() {
+		if time.now() > deadline {
+			assert false, 'receiving session did not fail on duplicate stream SYN'
+			break
+		}
+		time.sleep(5 * time.millisecond)
+	}
+	assert ss.close_error().code() == error_duplicate_stream.code()
+}
+
+// test_recv_loop_handles_peer_go_away asserts that receiving a GoAway frame
+// closes the session with close_error() reporting error_go_away, so callers
+// can distinguish "peer said goodbye" from a local/connection failure.
+fn test_recv_loop_handles_peer_go_away() {
+	mut cs, mut ss := new_test_session_pair() or {
+		assert false, 'failed to establish session pair: ${err}'
+		return
+	}
+	defer {
+		cs.close() or {}
+	}
+
+	hdr := new_header(type_go_away, 0, 0, go_away_normal)
+	cs.conn.write(hdr.encode()) or { assert false, 'write failed: ${err}' }
+
+	deadline := time.now().add(2 * time.second)
+	for !ss.is_closed() {
+		if time.now() > deadline {
+			assert false, 'receiving session did not close on peer GoAway'
+			break
+		}
+		time.sleep(5 * time.millisecond)
+	}
+	assert ss.close_error().code() == error_go_away.code()
+}
+
+// test_go_away_code_classification locks in go_away_code_for/
+// go_away_code_for_close's mapping from cause to wire GoAway error code,
+// guarding the .code()-based classification (see errors.v) against a future
+// change accidentally reintroducing fragile .msg()-based comparison.
+fn test_go_away_code_classification() {
+	assert go_away_code_for(error_short_header) == go_away_protocol_error
+	assert go_away_code_for(error_invalid_version) == go_away_protocol_error
+	assert go_away_code_for(error_recv_window_exceeded) == go_away_protocol_error
+	assert go_away_code_for(error_send_window_overflow) == go_away_protocol_error
+	assert go_away_code_for(error_duplicate_stream) == go_away_protocol_error
+	assert go_away_code_for(error_unexpected_frame_type) == go_away_protocol_error
+	assert go_away_code_for(error_session_shutdown) == go_away_internal_error
+	assert go_away_code_for(error_go_away) == go_away_internal_error
+
+	assert go_away_code_for_close(error_session_shutdown) == go_away_normal
+	assert go_away_code_for_close(error_keepalive_timeout) == go_away_internal_error
+	assert go_away_code_for_close(error_recv_window_exceeded) == go_away_protocol_error
+}
+
+// test_session_keepalive_timeout_closes_session asserts that a session with
+// keepalive enabled treats a peer that never acks Ping frames as dead once
+// keepalive_timeout elapses, closing itself with error_keepalive_timeout.
+fn test_session_keepalive_timeout_closes_session() {
+	mut client_conn, server_conn := dial_loopback_pair()!
+	mut cfg := default_config()
+	cfg.enable_keepalive = true
+	cfg.keepalive_interval = 20 * time.millisecond
+	cfg.keepalive_timeout = 20 * time.millisecond
+	mut ss := server(server_conn, cfg)!
+	defer {
+		ss.close() or {}
+		client_conn.close() or {}
+	}
+
+	deadline := time.now().add(2 * time.second)
+	for !ss.is_closed() {
+		if time.now() > deadline {
+			assert false, 'session did not close on missing keepalive pong'
+			break
+		}
+		time.sleep(10 * time.millisecond)
+	}
+	assert ss.close_error().code() == error_keepalive_timeout.code()
+}
+
+// test_session_close_joins_background_threads asserts that close() itself
+// returns in bounded time (rather than hanging) once it joins recv_loop
+// (and keepalive_loop, if enabled) via thread.wait() — a regression guard
+// against close() ever joining the wrong thread (e.g. itself) and
+// deadlocking, since close() is only ever invoked from the application's own
+// calling thread, never from recv_loop/keepalive_loop themselves.
+fn test_session_close_joins_background_threads() {
+	mut cs, mut ss := new_test_session_pair() or {
+		assert false, 'failed to establish session pair: ${err}'
+		return
+	}
+	defer {
+		cs.close() or {}
+	}
+
+	// Give recv_loop and keepalive_loop a moment to actually start before we
+	// close, so this test can't pass by accident.
+	time.sleep(50 * time.millisecond)
+
+	start := time.now()
+	ss.close() or { assert false, 'close() returned an error: ${err}' }
+	elapsed := time.since(start)
+
+	assert ss.is_closed()
+	assert elapsed < 2 * time.second, 'close() took ${elapsed} to return — recv_thread.wait()/keepalive_thread.wait() may be hanging'
+}
+
+// test_session_concurrent_close_does_not_double_join asserts that calling
+// close() from multiple threads at the same time is safe: only the first
+// caller may actually join recv_thread/keepalive_thread (thread.wait()
+// compiles to pthread_join, and POSIX leaves concurrent joins of the same
+// thread undefined), while every other concurrent caller still blocks until
+// that join has completed and returns without error, so all callers
+// observe close()'s documented "threads have exited" guarantee.
+fn test_session_concurrent_close_does_not_double_join() {
+	mut cs, mut ss := new_test_session_pair() or {
+		assert false, 'failed to establish session pair: ${err}'
+		return
+	}
+	defer {
+		cs.close() or {}
+	}
+
+	// Give recv_loop and keepalive_loop a moment to actually start before we
+	// close, so this test can't pass by accident.
+	time.sleep(50 * time.millisecond)
+
+	done_ch := chan bool{cap: 4}
+	for _ in 0 .. 4 {
+		spawn fn (mut s Session, done_ch chan bool) {
+			s.close() or { assert false, 'concurrent close() returned an error: ${err}' }
+			done_ch <- true
+		}(mut ss, done_ch)
+	}
+
+	for i in 0 .. 4 {
+		select {
+			_ := <-done_ch {}
+			5 * time.second {
+				assert false, 'concurrent close() call ${i} did not return in time — possible double-join hang'
+			}
+		}
+	}
+
+	assert ss.is_closed()
+}

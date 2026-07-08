@@ -1,13 +1,16 @@
 # vlang-yamux
 
+[![test](https://github.com/diamonddiver/vlang-yamux/actions/workflows/test.yml/badge.svg)](https://github.com/diamonddiver/vlang-yamux/actions)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+
 A V language port of HashiCorp's [yamux](https://github.com/hashicorp/yamux) — Yet Another
 Multiplexer. It lets you run many independent, flow-controlled logical streams over a single
 already-established connection (e.g. one TCP connection), each with its own `Open`/`Accept`/
 `Close`/`Read`/`Write`.
 
-**Status: v1 proof-of-concept.** It mirrors hashicorp/yamux's wire protocol (frame layout,
+**Status: v0.1.0 proof-of-concept.** It mirrors hashicorp/yamux's wire protocol (frame layout,
 flags, flow control, keepalive) closely enough to be a faithful port, not a redesign, but it
-hasn't seen production hardening. Treat it as a starting point.
+hasn't seen production hardening. Treat it as a starting point. [See CHANGELOG](CHANGELOG.md) for version history.
 
 ## Why V
 
@@ -85,6 +88,9 @@ A full runnable example (dial/listen, open/accept a stream, echo bytes back) liv
 `examples/echo/` — see the header comments in `examples/echo/client.v` and
 `examples/echo/server.v` for the exact commands to run it.
 
+**Note:** `AGENTS.md` and `CLAUDE.md` are AI coding assistant configuration files for developers
+using Claude Code, Cursor, or similar tools. Ignore them if you're not using one of these.
+
 ## Config knobs (`config.v`)
 
 `yamux.default_config()` returns:
@@ -138,7 +144,19 @@ both the `Dockerfile`'s `ARG V_VERSION` default and the Makefile's `V_VERSION` v
 — they must stay in sync since `make docker-test`/`make docker-build` pass the Makefile's value
 in as the Dockerfile's build arg.
 
+## Architecture
+
+For details on the design rationale, concurrency model, and frame protocol, see
+[docs/design/](docs/design/) — it explains why V's concurrency primitives (`spawn`, `chan`,
+`sync.Mutex`) map cleanly to the original Go yamux.
+
+## Contributing
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) for how to report bugs, run tests, and submit PRs.
+
 ## License
 
 MIT — see [LICENSE](LICENSE). This is an independent port; it is not affiliated with or
 endorsed by HashiCorp.
+
+💎

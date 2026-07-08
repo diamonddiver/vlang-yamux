@@ -29,9 +29,14 @@ const stream_wait_poll = 100 * time.millisecond
 // max_frame_payload is the largest Data payload this implementation will
 // put in a single frame when writing. Not part of the wire protocol (any
 // length up to the peer's granted window is legal) — purely a local
-// chunking choice so one large Write() doesn't monopolize the connection
-// and starve other streams' frames.
-const max_frame_payload = u32(64 * 1024)
+// chunking choice trading off two costs: too small and a bulk Write()
+// pays a write_mu acquisition + conn.write() syscall + frame header for
+// every 64KB, dominating throughput on fast connections; too large and one
+// stream can monopolize the shared connection for longer, delaying other
+// streams' frames. 256KB keeps per-frame overhead low for bulk transfers
+// while still bounding worst-case head-of-line delay to a single 256KB
+// write at typical LAN/WAN bandwidths.
+const max_frame_payload = u32(256 * 1024)
 
 // max_u32 is the largest value a u32 can hold, used to bounds-check
 // WindowUpdate deltas before adding them to send_window so a malformed or
